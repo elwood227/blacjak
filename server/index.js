@@ -514,7 +514,8 @@ if (fs.existsSync(distPath)) {
   });
 }
 
-server.listen(PORT, () => {
-  console.log(`🎰 Ochko server running on http://localhost:${PORT}`);
+server.listen(PORT, '0.0.0.0', () => {
+  console.log(`🎰 Ochko server running on http://0.0.0.0:${PORT}`);
+  console.log(`   → Access over network: http://YOUR_VPS_IP:${PORT}`);
   console.log('SQLite DB at ./data/ochko.db');
 });

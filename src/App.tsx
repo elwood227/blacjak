@@ -9,7 +9,13 @@ import { PlayingCard } from './components/PlayingCard';
 import { Hand } from './components/Hand';
 import type { ClientRoom, Player, Card, GamePhase } from './lib/types';
 
-const SOCKET_URL = import.meta.env.DEV ? '' : (window.location.origin);
+// Socket connection target:
+// - In production (npm start): same origin (backend serves frontend on same port)
+// - In dev: '' = connect to the Vite dev server (which proxies /socket.io → backend via vite.config)
+//   This works even when accessing over network (http://vps-ip:5173) because the page origin is the VPS.
+const SOCKET_URL = import.meta.env.DEV 
+  ? (import.meta.env.VITE_SOCKET_URL || '') 
+  : (window.location.origin);
 
 interface BetButton { label: string; value: number }
 

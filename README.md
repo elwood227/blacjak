@@ -71,38 +71,107 @@ ochko/
 └── dist/            # после npm run build
 ```
 
-## Деплой на reg.ru
+## Запуск на VPS (рекомендуется для сети)
 
-### Вариант A — Node.js хостинг reg.ru
+### Самый простой и правильный способ — Production режим (один порт)
 
-1. Загрузи весь проект (кроме node_modules и data)
-2. В панели укажи:
-   - Node.js версия 20+
-   - Команда запуска: `npm start`
-   - Порт: 3001 (или настрой переменную PORT)
-3. Перед загрузкой:
+```bash
+# 1. Убедись, что предыдущий процесс убит
+fuser -k 3001/tcp || true
+
+# 2. Сборка + запуск
+npm ci
+npm run build
+npm start
+```
+
+Затем открой в браузере:
+
+**http://IP_ТВОЕГО_СЕРВЕРА:3001**
+
+- Всё (фронтенд + бэкенд + WebSocket) работает на одном порту.
+- Нет проблем с прокси и CORS.
+- Идеально для VPS.
+
+### Если хочешь режим разработки (с HMR и watch)
+
+```bash
+# Убить старый процесс
+fuser -k 3001/tcp || true
+
+# Запуск с доступом по сети
+npm run dev:network
+```
+
+Открой:
+- Клиент: `http://IP_СЕРВЕРА:5173`
+- Бэкенд: `http://IP_СЕРВЕРА:3001` (внутренне)
+
+> **Важно:** Vite теперь по умолчанию слушает все интерфейсы (`host: true` в vite.config).
+
+### Убить процесс на порту (если "address already in use")
+
+```bash
+# Найти и убить
+fuser -k 3001/tcp
+# или
+lsof -i :3001
+kill -9 <PID>
+```
+
+### Firewall / открытие порта
+
+На большинстве VPS (Ubuntu/Debian):
+
+```bash
+ufw allow 3001/tcp
+ufw allow 5173/tcp   # только если используешь dev:network
+ufw reload
+```
+
+Или если облако (DigitalOcean, Hetzner, etc.) — открой порт в Security Group / Firewall панели.
+
+### Постоянный запуск (чтобы не падал при выходе из ssh)
+
+Рекомендуется **PM2**:
+
+```bash
+npm install -g pm2
+
+# После билда
+pm2 start server/index.js --name ochko --time
+pm2 save
+pm2 startup
+```
+
+Логи: `pm2 logs ochko`
+
+Перезапуск: `pm2 restart ochko`
+
+### Переменные окружения
+
+- `PORT=3001` — можно поменять
+
+Пример:
+
+```bash
+PORT=8080 npm start
+```
+
+---
+
+## Деплой на reg.ru (Node.js хостинг)
+
+1. Загрузи проект (без `node_modules` и `data`)
+2. В настройках хостинга:
+   - Запуск: `npm start`
+   - Node версия 20+
+3. Перед загрузкой обязательно:
    ```bash
    npm ci
    npm run build
    ```
-4. Создай папку `data` (пустую) или она создастся.
-5. better-sqlite3 — нативный модуль. На большинстве хостингов reg.ru нужно собрать или использовать prebuilt. Если упадёт — напиши в поддержку или используй VPS.
-
-### Вариант B — VPS / Docker (рекомендуется)
-
-```bash
-# На сервере
-npm ci --production=false
-npm run build
-npm start
-# или используй pm2
-pm2 start server/index.js --name ochko
-```
-
-Также можно собрать Dockerfile (простой node).
-
-Переменные окружения:
-- `PORT` — по умолчанию 3001
+4. better-sqlite3 — нативная библиотека. На shared-хостинге reg.ru иногда требуется prebuild. Проще использовать VPS.
 
 ## TODO / Идеи для улучшения
 
