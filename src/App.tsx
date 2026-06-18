@@ -17,6 +17,25 @@ const SOCKET_URL = import.meta.env.DEV
   ? (import.meta.env.VITE_SOCKET_URL || '') 
   : (window.location.origin);
 
+const PLAYER_ID_KEY = 'ochko_playerId';
+const LAST_ROOM_KEY = 'ochko_lastRoom';
+const LAST_NAME_KEY = 'ochko_lastName';
+
+function getOrCreatePlayerId(): string {
+  let id = localStorage.getItem(PLAYER_ID_KEY);
+  if (!id) {
+    id = (typeof crypto !== 'undefined' && crypto.randomUUID)
+      ? crypto.randomUUID()
+      : 'pid_' + Math.random().toString(36).slice(2) + Date.now().toString(36);
+    localStorage.setItem(PLAYER_ID_KEY, id);
+  }
+  return id;
+}
+
+function saveName(n: string) {
+  if (n) localStorage.setItem(LAST_NAME_KEY, n);
+}
+
 interface BetButton { label: string; value: number }
 
 const BET_AMOUNTS: BetButton[] = [
@@ -60,12 +79,40 @@ export default function App() {
   const isHost = room?.isHost ?? false;
   const phase: GamePhase = room?.game.phase ?? 'waiting';
 
-  // Connect & listeners
+  // Prefill name from current player if we don't have one
+  useEffect(() => {
+    if (room && myPlayer && !name) {
+      setName(myPlayer.name);
+    }
+  }, [room, myPlayer]);
+
+  // Connect & listeners + auto-rejoin on refresh / reconnect
   useEffect(() => {
     const s = getSocket();
 
+    const tryAutoRejoin = () => {
+      const savedRoom = localStorage.getItem(LAST_ROOM_KEY);
+      const savedPid = localStorage.getItem(PLAYER_ID_KEY);
+      const savedName = localStorage.getItem(LAST_NAME_KEY) || name.trim() || 'Игрок';
+
+      if (savedRoom && savedPid && !room) {
+        s.emit('join_room', { code: savedRoom, name: savedName, playerId: savedPid }, (res: any) => {
+          if (res?.ok) {
+            setRoomCode(savedRoom);
+            setName(savedName);
+          } else {
+            localStorage.removeItem(LAST_ROOM_KEY);
+          }
+        });
+      }
+    };
+
     s.on('room_updated', ({ room: newRoom }: { room: ClientRoom }) => {
       setRoom(newRoom);
+      // If we have a room, make sure storage is updated
+      if (newRoom?.code) {
+        localStorage.setItem(LAST_ROOM_KEY, newRoom.code);
+      }
     });
 
     s.on('error', (msg: string) => {
@@ -77,7 +124,6 @@ export default function App() {
     });
 
     s.on('round_ended', ({ results }: any) => {
-      // Celebrate personal wins
       if (room) {
         const myResult = results?.[room.myId];
         if (myResult?.result === 'win' || myResult?.result === 'blackjack') {
@@ -87,13 +133,25 @@ export default function App() {
       }
     });
 
+    // Try auto rejoin when socket connects (including reconnects)
+    s.on('connect', () => {
+      // Small delay to allow state
+      setTimeout(tryAutoRejoin, 150);
+    });
+
+    // Initial attempt (in case already connected)
+    if (s.connected) {
+      setTimeout(tryAutoRejoin, 300);
+    }
+
     return () => {
       s.off('room_updated');
       s.off('error');
       s.off('game_started');
       s.off('round_ended');
+      s.off('connect');
     };
-  }, [room?.myId]);
+  }, [room?.myId, name]);
 
   const createRoom = useCallback(() => {
     const cleanName = name.trim();
@@ -103,23 +161,29 @@ export default function App() {
     }
     setIsConnecting(true);
 
+    const pid = getOrCreatePlayerId();
     const s = getSocket();
-    s.emit('create_room', { name: cleanName }, (res: any) => {
+
+    s.emit('create_room', { name: cleanName, playerId: pid }, (res: any) => {
       setIsConnecting(false);
       if (res?.error) {
         toast.error(res.error);
         return;
       }
       if (res?.code) {
+        const finalPid = res.playerId || pid;
+        localStorage.setItem(PLAYER_ID_KEY, finalPid);
+        localStorage.setItem(LAST_ROOM_KEY, res.code);
+        saveName(cleanName);
         setRoomCode(res.code);
         toast.success(`Комната создана: ${res.code}`);
       }
     });
   }, [name]);
 
-  const joinRoom = useCallback(() => {
-    const code = (joinCode || '').toUpperCase().trim();
-    const cleanName = name.trim();
+  const joinRoom = useCallback((codeOverride?: string, nameOverride?: string) => {
+    const code = (codeOverride || joinCode || '').toUpperCase().trim();
+    const cleanName = (nameOverride || name).trim();
     if (!code || code.length !== 6) {
       toast.error('Код комнаты должен быть 6 символов');
       return;
@@ -130,13 +194,22 @@ export default function App() {
     }
     setIsConnecting(true);
 
+    const pid = getOrCreatePlayerId();
     const s = getSocket();
-    s.emit('join_room', { code, name: cleanName }, (res: any) => {
+
+    s.emit('join_room', { code, name: cleanName, playerId: pid }, (res: any) => {
       setIsConnecting(false);
       if (!res?.ok) {
         toast.error(res?.error || 'Не удалось войти');
+        // Clear bad storage
+        localStorage.removeItem(LAST_ROOM_KEY);
         return;
       }
+
+      const finalPid = res.playerId || pid;
+      localStorage.setItem(PLAYER_ID_KEY, finalPid);
+      localStorage.setItem(LAST_ROOM_KEY, code);
+      saveName(cleanName);
       setRoomCode(code);
       toast.success('Вы вошли в комнату');
     });
@@ -145,6 +218,7 @@ export default function App() {
   const leaveRoom = () => {
     const s = getSocket();
     s.emit('leave_room');
+    localStorage.removeItem(LAST_ROOM_KEY);
     setRoom(null);
     setRoomCode('');
     setJoinCode('');
@@ -193,14 +267,23 @@ export default function App() {
   // Results per player
   const getResultLabel = (p: Player) => {
     if (!showResults || !room) return null;
-    // We don't have outcome in client state, show simple comparison
+    const isMe = p.id === room.myId;
     const dVal = getHandValue(room.game.dealer.hand);
     const pVal = getHandValue(p.hand);
+
     if (p.status === 'bust') return { text: 'Перебор', cls: 'result-lose' };
-    if (dVal > 21) return { text: 'Вы выиграли', cls: 'result-win' };
-    if (pVal > dVal) return { text: 'Вы выиграли', cls: 'result-win' };
-    if (pVal < dVal) return { text: 'Проиграли', cls: 'result-lose' };
-    return { text: 'Ничья', cls: 'result-push' };
+
+    let won = false;
+    if (dVal > 21) won = true;
+    else if (pVal > dVal) won = true;
+    else if (pVal < dVal) won = false;
+    else return { text: 'Ничья', cls: 'result-push' };
+
+    if (won) {
+      return { text: isMe ? 'Вы выиграли' : 'Выиграл', cls: 'result-win' };
+    } else {
+      return { text: isMe ? 'Проиграли' : 'Проиграл', cls: 'result-lose' };
+    }
   };
 
   return (
@@ -263,7 +346,7 @@ export default function App() {
                     className="input w-full"
                     placeholder="Ваше имя"
                     value={name}
-                    onChange={(e) => setName(e.target.value)}
+                    onChange={(e) => { setName(e.target.value); saveName(e.target.value); }}
                     onKeyDown={(e) => e.key === 'Enter' && createRoom()}
                     maxLength={16}
                   />
@@ -297,12 +380,12 @@ export default function App() {
                     className="input w-full"
                     placeholder="Ваше имя"
                     value={name}
-                    onChange={(e) => setName(e.target.value)}
+                    onChange={(e) => { setName(e.target.value); saveName(e.target.value); }}
                     onKeyDown={(e) => e.key === 'Enter' && joinRoom()}
                     maxLength={16}
                   />
                   <button
-                    onClick={joinRoom}
+                    onClick={() => joinRoom()}
                     disabled={isConnecting || !name.trim() || joinCode.length !== 6}
                     className="btn btn-secondary w-full text-lg py-4 disabled:opacity-60"
                   >
@@ -348,9 +431,11 @@ export default function App() {
                 <AnimatePresence>
                   {room.players.map((p) => {
                     const isMe = p.id === room.myId;
-                    const val = getHandValue(p.hand);
+                    const isHandVisible = isMe || phase === 'results';
+                    const val = isHandVisible ? getHandValue(p.hand) : 0;
                     const result = getResultLabel(p);
                     const canThisPlayerAct = isMe && canAct;
+                    const displayCount = p.cardsCount ?? p.hand.length;
 
                     return (
                       <motion.div
@@ -370,7 +455,24 @@ export default function App() {
                           </div>
                         </div>
 
-                        <Hand cards={p.hand} label={p.bet > 0 ? `СТАВКА ${p.bet}` : undefined} value={val > 0 ? val : undefined} />
+                        {/* Hands - private for other players until results */}
+                        {isHandVisible ? (
+                          <Hand 
+                            cards={p.hand} 
+                            label={p.bet > 0 ? `СТАВКА ${p.bet}` : undefined} 
+                            value={val > 0 ? val : undefined} 
+                          />
+                        ) : (
+                          <div className="flex gap-2 min-h-[120px] items-center justify-center">
+                            {displayCount > 0 ? (
+                              Array.from({ length: displayCount }).map((_, i) => (
+                                <PlayingCard key={i} isBack delay={i} />
+                              ))
+                            ) : (
+                              <div className="w-[78px] h-[110px] rounded-xl border border-white/10 bg-white/5" />
+                            )}
+                          </div>
+                        )}
 
                         {/* Status badges */}
                         <div className="h-5 text-xs">

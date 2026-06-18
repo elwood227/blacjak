@@ -9,9 +9,10 @@ export interface Card {
 }
 
 export interface Player {
-  id: string;           // socket.id
+  id: string;           // stable playerId (persists across refreshes)
   name: string;
   hand: Card[];
+  cardsCount?: number;
   bet: number;
   chips: number;
   status: 'waiting' | 'playing' | 'stand' | 'bust' | 'blackjack';
@@ -58,8 +59,8 @@ export interface ServerToClientEvents {
 }
 
 export interface ClientToServerEvents {
-  create_room: (data: { name: string }, cb: (res: { code: string } | { error: string }) => void) => void;
-  join_room: (data: { code: string; name: string }, cb: (res: { ok: boolean; error?: string }) => void) => void;
+  create_room: (data: { name: string; playerId: string }, cb: (res: { code: string; playerId: string } | { error: string }) => void) => void;
+  join_room: (data: { code: string; name: string; playerId: string }, cb: (res: { ok: boolean; playerId?: string; error?: string }) => void) => void;
   leave_room: () => void;
   start_game: () => void;
   place_bet: (bet: number) => void;

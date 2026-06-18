@@ -51,25 +51,41 @@ function generateCode() {
   return code;
 }
 
-function getClientRoom(code, mySocketId) {
+function getClientRoom(code, myPlayerId) {
   const room = rooms.get(code);
   if (!room) return null;
 
-  const players = Object.values(room.players).map(p => ({
-    id: p.id,
-    name: p.name,
-    hand: p.hand,
-    bet: p.bet,
-    chips: p.chips,
-    status: p.status,
-  }));
+  const phase = room.game.phase;
+  const handsVisible = phase === 'results';
+
+  const players = Object.values(room.players).map(p => {
+    const isMe = p.playerId === myPlayerId;
+    return {
+      id: p.playerId,           // stable id
+      name: p.name,
+      hand: (isMe || handsVisible) ? p.hand : [],
+      cardsCount: p.hand.length,
+      bet: p.bet,
+      chips: p.chips,
+      status: p.status,
+    };
+  });
+
+  const sanitizedGame = {
+    ...room.game,
+    players: players,
+    dealer: {
+      hand: room.game.dealer.hand,
+      revealed: room.game.dealer.revealed,
+    }
+  };
 
   return {
     code,
     players,
-    game: room.game,
-    isHost: room.hostId === mySocketId,
-    myId: mySocketId,
+    game: sanitizedGame,
+    isHost: room.hostId === myPlayerId,
+    myId: myPlayerId,
   };
 }
 
@@ -77,13 +93,27 @@ function broadcastRoom(code) {
   const room = rooms.get(code);
   if (!room) return;
 
-  // Send personalized view (each player sees their own id)
-  for (const [socketId] of Object.entries(room.players)) {
-    const clientRoom = getClientRoom(code, socketId);
-    if (clientRoom) {
-      io.to(socketId).emit('room_updated', { room: clientRoom });
+  // Send personalized view to each active socket using stable playerId
+  for (const p of Object.values(room.players)) {
+    if (p.socketId) {
+      const clientRoom = getClientRoom(code, p.playerId);
+      if (clientRoom) {
+        io.to(p.socketId).emit('room_updated', { room: clientRoom });
+      }
     }
   }
+}
+
+// Find player by current socket id
+function getPlayerBySocket(socketId) {
+  for (const [code, room] of rooms.entries()) {
+    for (const [playerId, player] of Object.entries(room.players)) {
+      if (player.socketId === socketId) {
+        return { code, room, playerId, player };
+      }
+    }
+  }
+  return null;
 }
 
 function createEmptyGame() {
@@ -117,23 +147,26 @@ io.on('connection', (socket) => {
   console.log('🔌 Client connected:', socket.id);
 
   // Create room
-  socket.on('create_room', ({ name }, callback) => {
+  socket.on('create_room', ({ name, playerId }, callback) => {
     try {
       if (!name || name.trim().length < 1) {
         return callback({ error: 'Введите имя' });
       }
+      if (!playerId) {
+        return callback({ error: 'Ошибка идентификации' });
+      }
       const cleanName = name.trim().slice(0, 16);
 
       const code = generateCode();
-      const playerId = socket.id;
 
       // Create in DB
       db.createRoom(code, playerId);
       db.addPlayerToRoom(code, playerId, cleanName, 1000);
 
-      // Create in memory
+      // Create in memory - keyed by stable playerId
       const initialPlayer = {
-        id: playerId,
+        playerId,
+        socketId: socket.id,
         name: cleanName,
         hand: [],
         bet: 0,
@@ -153,7 +186,7 @@ io.on('connection', (socket) => {
       rooms.set(code, roomData);
 
       socket.join(code);
-      callback({ code });
+      callback({ code, playerId });
       broadcastRoom(code);
     } catch (e) {
       console.error('create_room error', e);
@@ -161,8 +194,8 @@ io.on('connection', (socket) => {
     }
   });
 
-  // Join room
-  socket.on('join_room', ({ code, name }, callback) => {
+  // Join room (supports rejoin with stable playerId)
+  socket.on('join_room', ({ code, name, playerId }, callback) => {
     try {
       const upperCode = (code || '').toUpperCase().trim();
       if (!upperCode || upperCode.length !== 6) {
@@ -170,6 +203,9 @@ io.on('connection', (socket) => {
       }
       if (!name || name.trim().length < 1) {
         return callback({ ok: false, error: 'Введите имя' });
+      }
+      if (!playerId) {
+        return callback({ ok: false, error: 'Ошибка идентификации игрока' });
       }
 
       const cleanName = name.trim().slice(0, 16);
@@ -181,7 +217,6 @@ io.on('connection', (socket) => {
         if (!dbRoom) {
           return callback({ ok: false, error: 'Комната не найдена или истекла' });
         }
-        // Rehydrate minimal (no live hands - will reset if needed)
         room = {
           code: upperCode,
           players: {},
@@ -192,18 +227,23 @@ io.on('connection', (socket) => {
         rooms.set(upperCode, room);
       }
 
-      const playerId = socket.id;
+      // Strict check: if this playerId already exists in room, re-attach (refresh case)
+      let existingPlayer = room.players[playerId];
 
-      // Prevent too many
-      if (Object.keys(room.players).length >= 5) {
-        return callback({ ok: false, error: 'Комната заполнена (макс 5 игроков)' });
-      }
+      if (existingPlayer) {
+        // Re-attach to existing seat - IMPORTANT for refresh
+        existingPlayer.socketId = socket.id;
+        existingPlayer.name = cleanName; // allow name update
+      } else {
+        // New player
+        if (Object.keys(room.players).length >= 5) {
+          return callback({ ok: false, error: 'Комната заполнена (макс 5 игроков)' });
+        }
 
-      // Add / rejoin
-      if (!room.players[playerId]) {
-        const chips = 1000; // fresh stack for simplicity
+        const chips = 1000;
         room.players[playerId] = {
-          id: playerId,
+          playerId,
+          socketId: socket.id,
           name: cleanName,
           hand: [],
           bet: 0,
@@ -215,15 +255,15 @@ io.on('connection', (socket) => {
 
       socket.join(upperCode);
 
-      // If game was in progress and everyone left etc, reset appropriately
-      const numPlayers = Object.keys(room.players).length;
-      if (room.game.phase !== 'waiting' && numPlayers === 1) {
+      // Auto reset only if the room was abandoned
+      const activePlayers = Object.keys(room.players).length;
+      if (room.game.phase !== 'waiting' && activePlayers === 1) {
         room.game = createEmptyGame();
       }
 
       room.game.players = Object.values(room.players);
 
-      callback({ ok: true });
+      callback({ ok: true, playerId });
       broadcastRoom(upperCode);
     } catch (e) {
       console.error('join error', e);
@@ -233,27 +273,27 @@ io.on('connection', (socket) => {
 
   socket.on('leave_room', () => {
     try {
-      for (const [code, room] of rooms.entries()) {
-        if (room.players[socket.id]) {
-          const wasHost = room.hostId === socket.id;
-          delete room.players[socket.id];
-          db.removePlayerFromRoom(code, socket.id);
+      const found = getPlayerBySocket(socket.id);
+      if (!found) return;
 
-          room.game.players = Object.values(room.players);
+      const { code, room, playerId } = found;
+      const wasHost = room.hostId === playerId;
 
-          if (Object.keys(room.players).length === 0) {
-            rooms.delete(code);
-          } else {
-            if (wasHost) {
-              // transfer host to first remaining
-              room.hostId = Object.keys(room.players)[0];
-            }
-            broadcastRoom(code);
-          }
-          socket.leave(code);
-          break;
+      // On explicit leave — remove the player
+      delete room.players[playerId];
+      db.removePlayerFromRoom(code, playerId);
+
+      room.game.players = Object.values(room.players);
+
+      if (Object.keys(room.players).length === 0) {
+        rooms.delete(code);
+      } else {
+        if (wasHost) {
+          room.hostId = Object.keys(room.players)[0];
         }
+        broadcastRoom(code);
       }
+      socket.leave(code);
     } catch (e) {
       console.error(e);
     }
@@ -261,16 +301,15 @@ io.on('connection', (socket) => {
 
   // Start game (host only)
   socket.on('start_game', () => {
-    const room = findRoomBySocket(socket.id);
-    if (!room) return;
+    const found = getPlayerBySocket(socket.id);
+    if (!found) return;
 
+    const { room } = found;
     const num = Object.keys(room.players).length;
     if (num < 1) return;
 
-    // Reset everything for new round
     resetForNewRound(room);
 
-    // Give initial bets of 0, waiting for players to place
     room.game.phase = 'betting';
     room.game.message = 'Все игроки должны сделать ставку';
 
@@ -282,11 +321,10 @@ io.on('connection', (socket) => {
 
   // Place bet
   socket.on('place_bet', (betAmount) => {
-    const room = findRoomBySocket(socket.id);
-    if (!room || room.game.phase !== 'betting') return;
+    const found = getPlayerBySocket(socket.id);
+    if (!found || found.room.game.phase !== 'betting') return;
 
-    const player = room.players[socket.id];
-    if (!player) return;
+    const { room, player } = found;
 
     const amount = Math.max(10, Math.min(500, Math.floor(betAmount)));
     if (amount > player.chips) return;
@@ -294,10 +332,8 @@ io.on('connection', (socket) => {
     player.bet = amount;
     player.status = 'playing';
 
-    // Check if all have bet
     const allBet = Object.values(room.players).every(p => p.bet > 0);
     if (allBet && Object.keys(room.players).length > 0) {
-      // Deal cards!
       startDealing(room);
     }
 
@@ -306,21 +342,16 @@ io.on('connection', (socket) => {
   });
 
   function startDealing(room) {
-    const numPlayers = Object.keys(room.players).length;
-    const playerIds = Object.keys(room.players);
+    const playerEntries = Object.entries(room.players);
+    const numPlayers = playerEntries.length;
 
-    // Fresh deck for round
     let deck = shuffle(createDeck(1));
-
     const { deck: remaining, playerHands, dealerHand } = dealInitial(deck, numPlayers);
     deck = remaining;
 
-    // Store deck in room for subsequent hits/doubles
     room._deck = deck;
 
-    // Assign hands + determine initial status
-    playerIds.forEach((pid, idx) => {
-      const p = room.players[pid];
+    playerEntries.forEach(([playerId, p], idx) => {
       p.hand = playerHands[idx];
       const val = getHandValue(p.hand);
 
@@ -358,22 +389,20 @@ io.on('connection', (socket) => {
 
     // Compute outcomes & payouts
     const outcomes = {};
-    for (const [pid, p] of Object.entries(room.players)) {
+    for (const [playerId, p] of Object.entries(room.players)) {
       const outcome = getOutcome(p.hand, room.game.dealer.hand);
-      outcomes[pid] = outcome;
+      outcomes[playerId] = outcome;
 
       if (outcome.payout > 0) {
-        const winAmount = Math.floor(p.bet * (outcome.payout - 1)); // profit
-        p.chips += winAmount + p.bet; // return bet + profit
+        const winAmount = Math.floor(p.bet * (outcome.payout - 1));
+        p.chips += winAmount + p.bet;
       } else if (outcome.result !== 'push') {
-        // lost bet already removed
+        // lost
       } else {
-        // push: return bet
         p.chips += p.bet;
       }
 
-      // Update db chips
-      db.updatePlayerChips(room.code, pid, p.chips);
+      db.updatePlayerChips(room.code, playerId, p.chips);
     }
 
     room.game.phase = 'results';
@@ -398,10 +427,10 @@ io.on('connection', (socket) => {
 
   // Player actions: hit / stand / double
   socket.on('player_action', (action) => {
-    const room = findRoomBySocket(socket.id);
-    if (!room || room.game.phase !== 'playing') return;
+    const found = getPlayerBySocket(socket.id);
+    if (!found || found.room.game.phase !== 'playing') return;
 
-    const player = room.players[socket.id];
+    const { room, player } = found;
     if (!player || player.status !== 'playing') return;
 
     if (!room._deck) room._deck = shuffle(createDeck(1));
@@ -421,7 +450,6 @@ io.on('connection', (socket) => {
     } else if (action === 'double') {
       if (!canDouble(player.hand, player.chips, player.bet)) return;
 
-      // Double bet
       const addBet = player.bet;
       player.bet += addBet;
       player.chips -= addBet;
@@ -436,7 +464,6 @@ io.on('connection', (socket) => {
       }
     }
 
-    // Remove temp deck ref if everyone done
     checkIfAllDone(room, room._deck);
     if (room.game.phase === 'results') {
       delete room._deck;
@@ -447,9 +474,10 @@ io.on('connection', (socket) => {
   });
 
   socket.on('next_round', () => {
-    const room = findRoomBySocket(socket.id);
-    if (!room) return;
+    const found = getPlayerBySocket(socket.id);
+    if (!found) return;
 
+    const { room } = found;
     resetForNewRound(room);
     db.saveGameState(room.code, room.game, 'playing');
 
@@ -457,33 +485,16 @@ io.on('connection', (socket) => {
   });
 
   socket.on('disconnect', () => {
-    // Same as leave
-    for (const [code, room] of rooms.entries()) {
-      if (room.players[socket.id]) {
-        const wasHost = room.hostId === socket.id;
-        delete room.players[socket.id];
-        db.removePlayerFromRoom(code, socket.id);
-
-        room.game.players = Object.values(room.players);
-
-        if (Object.keys(room.players).length === 0) {
-          rooms.delete(code);
-        } else {
-          if (wasHost) room.hostId = Object.keys(room.players)[0];
-          broadcastRoom(code);
-        }
-        break;
-      }
+    const found = getPlayerBySocket(socket.id);
+    if (found) {
+      // IMPORTANT: Do NOT delete the player on disconnect.
+      // This allows refresh/reconnect to keep the same seat, hand, chips etc.
+      found.player.socketId = null;
+      // We do not call db.remove here — player stays in room
+      broadcastRoom(found.code);
     }
-    console.log('🔌 Client disconnected:', socket.id);
+    console.log('🔌 Client disconnected (kept in game):', socket.id);
   });
-
-  function findRoomBySocket(socketId) {
-    for (const r of rooms.values()) {
-      if (r.players[socketId]) return r;
-    }
-    return null;
-  }
 });
 
 // ================== REST + STATIC ==================
