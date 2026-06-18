@@ -77,7 +77,7 @@ ochko/
 
 ```bash
 # 1. Убедись, что предыдущий процесс убит
-fuser -k 3001/tcp || true
+fuser -k 3005/tcp || true
 
 # 2. Сборка + запуск
 npm ci
@@ -87,7 +87,7 @@ npm start
 
 Затем открой в браузере:
 
-**http://IP_ТВОЕГО_СЕРВЕРА:3001**
+**http://IP_ТВОЕГО_СЕРВЕРА:3005**
 
 - Всё (фронтенд + бэкенд + WebSocket) работает на одном порту.
 - Нет проблем с прокси и CORS.
@@ -97,7 +97,7 @@ npm start
 
 ```bash
 # Убить старый процесс
-fuser -k 3001/tcp || true
+fuser -k 3005/tcp || true
 
 # Запуск с доступом по сети
 npm run dev:network
@@ -105,7 +105,7 @@ npm run dev:network
 
 Открой:
 - Клиент: `http://IP_СЕРВЕРА:5173`
-- Бэкенд: `http://IP_СЕРВЕРА:3001` (внутренне)
+- Бэкенд: `http://IP_СЕРВЕРА:3005` (внутренне)
 
 > **Важно:** Vite теперь по умолчанию слушает все интерфейсы (`host: true` в vite.config).
 
@@ -113,9 +113,9 @@ npm run dev:network
 
 ```bash
 # Найти и убить
-fuser -k 3001/tcp
+fuser -k 3005/tcp
 # или
-lsof -i :3001
+lsof -i :3005
 kill -9 <PID>
 ```
 
@@ -124,7 +124,7 @@ kill -9 <PID>
 На большинстве VPS (Ubuntu/Debian):
 
 ```bash
-ufw allow 3001/tcp
+ufw allow 3005/tcp
 ufw allow 5173/tcp   # только если используешь dev:network
 ufw reload
 ```
@@ -150,7 +150,7 @@ pm2 startup
 
 ### Переменные окружения
 
-- `PORT=3001` — можно поменять
+- `PORT=3005` — можно поменять (по умолчанию теперь 3005)
 
 Пример:
 

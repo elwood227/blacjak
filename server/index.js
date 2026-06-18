@@ -32,7 +32,7 @@ const io = new Server(server, {
   },
 });
 
-const PORT = process.env.PORT || 3001;
+const PORT = process.env.PORT || 3005;
 
 // In-memory active rooms (source of truth for live games)
 const rooms = new Map(); // code -> RoomData
